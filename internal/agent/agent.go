@@ -36,8 +36,9 @@ type NodeInfo struct {
 
 // Snapshot is everything the UI needs after any state change.
 type Snapshot struct {
-	Stats Stats
-	Tree  []NodeInfo
+	Stats    Stats
+	Tree     []NodeInfo
+	RootTask string
 }
 
 type Stats struct {
@@ -54,7 +55,9 @@ type Stats struct {
 }
 
 type Hooks struct {
-	Stream      io.Writer // streamed assistant text and tool output
+	Stream      io.Writer // progress text (tool commands, scope notices)
+	OnText      func(content string)
+	OnReasoning func(reasoning string)
 	OnEvent     func(typ string, data map[string]any)
 	OnSnapshot  func(Snapshot)
 	AskApproval func(ctx context.Context, command string) (string, error)
@@ -98,6 +101,8 @@ type Agent struct {
 	lastActual int
 	flatOverflow int
 	started   bool
+	turnOpened  bool
+	turnRetried bool
 }
 
 type estimator struct {
@@ -239,7 +244,7 @@ const spineInstruction = `
 Spine — how your work is organised (mandatory):
 - Your work is organised in scopes. The session starts at the root scope (the user's task). A scope is a declared subtask with a goal.
 - ` + "`spine`" + ` tool: action=open (with goal) enters a child scope; action=close (with result) finishes the current scope and returns one level; action=next (with result and goal) finishes the current scope and enters a sibling under the same parent.
-- All substantive work must happen inside an opened scope: ` + "`bash`" + ` is rejected while you are at the root scope. Open a scope (action=open) before running commands.
+- All substantive work must happen inside an opened scope: ` + "`bash`" + ` is rejected while you are at the root scope. For EVERY task — including writing, explaining or reasoning tasks that use no bash — open a scope first (action=open with the task goal), do the work inside it, then close it with the result and give the final answer.
 - Scope granularity: open ONE scope per meaningful unit of work (an outcome, not a single command). Inside an open scope run as many bash commands (one per model turn) as the work needs. Do NOT close and reopen between commands when the goal is the same.
 - Call close (or next) as the only tool call in that response, and only when the scope's outcome is achieved. Write the result with what future-you needs: findings, files changed, decisions, what remains.
 - Open a nested child only when a distinct subproblem needs its own work; otherwise keep working in the current scope.
@@ -388,6 +393,10 @@ func (a *Agent) Snapshot() Snapshot {
 		st.SavingsPct = int(float64(st.FlatEstimate-actual) / float64(st.FlatEstimate) * 100)
 	}
 	var nodes []NodeInfo
+	rootTask := ""
+	if a.tree != nil {
+		rootTask = a.tree.Root.Task
+	}
 	if a.mode == "spine" && a.tree != nil {
 		open := a.tree.OpenPath()
 		st.OpenScopes = len(open)
@@ -411,9 +420,8 @@ func (a *Agent) Snapshot() Snapshot {
 		walk(a.tree.Root, 0)
 	} else {
 		st.ActiveScope = "flat"
-		nodes = append(nodes, NodeInfo{ID: "flat", Task: "flat history (no scopes)", Depth: 0, Active: true})
 	}
-	return Snapshot{Stats: st, Tree: nodes}
+	return Snapshot{Stats: st, Tree: nodes, RootTask: rootTask}
 }
 
 func (a *Agent) notify() {
@@ -494,6 +502,8 @@ func (a *Agent) Ask(ctx context.Context, prompt string) (string, error) {
 	}
 	a.emit("user_message", map[string]any{"content": prompt})
 	a.storeAppend(provider.Message{Role: "user", Content: prompt})
+	a.turnOpened = false
+	a.turnRetried = false
 
 	finalText := ""
 	for iter := 0; iter < maxIterations; iter++ {
@@ -530,9 +540,17 @@ func (a *Agent) Ask(ctx context.Context, prompt string) (string, error) {
 			MaxOutput:   a.cfg.Model.MaxOutput,
 			Temperature: a.cfg.Model.Temperature,
 		}, func(content, reasoning string) {
-			if content != "" && !a.opt.JSON {
-				fmt.Fprint(a.stream, content)
-				streamed = true
+			if reasoning != "" && a.opt.Hooks != nil && a.opt.Hooks.OnReasoning != nil {
+				a.opt.Hooks.OnReasoning(reasoning)
+			}
+			if content != "" {
+				if a.opt.Hooks != nil && a.opt.Hooks.OnText != nil {
+					a.opt.Hooks.OnText(content)
+					streamed = true
+				} else if !a.opt.JSON {
+					fmt.Fprint(a.stream, content)
+					streamed = true
+				}
 			}
 		})
 		if err != nil {
@@ -571,6 +589,15 @@ func (a *Agent) Ask(ctx context.Context, prompt string) (string, error) {
 		})
 
 		if len(msg.ToolCalls) == 0 {
+			if a.mode == "spine" && a.tree != nil && a.tree.Active() == a.tree.Root && !a.turnOpened && !a.turnRetried {
+				// Strict rule: every task runs inside an opened scope.
+				a.turnRetried = true
+				a.storeAppend(msg)
+				a.storeAppend(provider.Message{Role: "user", Content: "<spine_reminder>You answered at the root scope without opening any scope. Every task must run inside a scope: call spine with action=open and the task goal, do the work inside that scope, then close it with action=close and a concise result. Then give the user the answer.</spine_reminder>"})
+				a.emit("nudge", map[string]any{"reason": "no_scope"})
+				streamed = false
+				continue
+			}
 			a.emit("assistant_final", map[string]any{"content": msg.Content})
 			finalText = msg.Content
 			break
@@ -730,6 +757,7 @@ func (a *Agent) execSpine(tc provider.ToolCall) string {
 			return "error: " + err.Error()
 		}
 		a.nudge = 0
+		a.turnOpened = true
 		a.emit("scope_open", map[string]any{"id": s.ID, "parent": s.Parent.ID, "goal": s.Task})
 		a.progress("\n[scope %s opened: %s]\n", s.ID, s.Task)
 		a.notify()
@@ -760,6 +788,7 @@ func (a *Agent) execSpine(tc provider.ToolCall) string {
 			return "error: " + err.Error()
 		}
 		a.nudge = 0
+		a.turnOpened = true
 		a.emit("scope_close", map[string]any{"id": id, "result": args.Result})
 		a.emit("scope_open", map[string]any{"id": s.ID, "parent": s.Parent.ID, "goal": s.Task})
 		a.progress("\n[scope %s closed; scope %s opened: %s]\n", id, s.ID, s.Task)
