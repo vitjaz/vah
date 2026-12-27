@@ -85,6 +85,7 @@ type Client struct {
 	BaseURL string
 	APIKey  string
 	HTTP    *http.Client
+	Headers map[string]string
 }
 
 func New(baseURL, apiKey string) *Client {
@@ -201,6 +202,9 @@ func (c *Client) doOnce(ctx context.Context, req Request, payload []byte, onDelt
 	if c.APIKey != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+c.APIKey)
 	}
+	for k, v := range c.Headers {
+		httpReq.Header.Set(k, v)
+	}
 	for k, v := range req.ExtraHeaders {
 		httpReq.Header.Set(k, v)
 	}
@@ -308,6 +312,9 @@ func (c *Client) ListModels(ctx context.Context) (map[string]any, error) {
 	}
 	if c.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.APIKey)
+	}
+	for k, v := range c.Headers {
+		req.Header.Set(k, v)
 	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {

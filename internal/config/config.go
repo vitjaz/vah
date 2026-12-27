@@ -4,6 +4,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/BurntSushi/toml"
 )
@@ -109,6 +110,26 @@ func Save(cfg Config) error {
 type writer struct{ buf []byte }
 
 func (w *writer) Write(p []byte) (int, error) { w.buf = append(w.buf, p...); return len(p), nil }
+
+// ModelHeaders returns the HTTP headers sent with model requests: configured
+// headers plus the defaults the endpoint needs (User-Agent always; a stable
+// x-opencode-session for opencode.ai gateways).
+func (c Config) ModelHeaders(sessionID string) map[string]string {
+	h := map[string]string{}
+	for k, v := range c.Model.Headers {
+		h[k] = v
+	}
+	if h["User-Agent"] == "" {
+		h["User-Agent"] = "vah/0.1"
+	}
+	if strings.Contains(c.Model.BaseURL, "opencode.ai") && h["x-opencode-session"] == "" {
+		if sessionID == "" {
+			sessionID = "default"
+		}
+		h["x-opencode-session"] = "vah-" + sessionID
+	}
+	return h
+}
 
 // ResolveAPIKey returns the API key: env var first, then credentials file.
 func ResolveAPIKey(cfg Config) (key string, source string) {

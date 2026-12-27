@@ -17,6 +17,7 @@ import (
 	"vah/internal/journal"
 	"vah/internal/provider"
 	"vah/internal/shell"
+	"vah/internal/tui"
 )
 
 const version = "0.1.0-dev"
@@ -27,10 +28,11 @@ func main() {
 
 func run(args []string) int {
 	if len(args) == 0 {
-		fmt.Print(usage())
-		return 0
+		return cmdTUI(nil)
 	}
 	switch args[0] {
+	case "tui":
+		return cmdTUI(args[1:])
 	case "run":
 		return cmdRun(args[1:])
 	case "init":
@@ -53,6 +55,8 @@ func usage() string {
 	return `vah — personal coding-agent harness
 
 Usage:
+  vah                           start the TUI (same as 'vah tui')
+  vah tui [--cwd dir] [--mode spine|flat]
   vah run [flags] <prompt...>   run one task headless
   vah init                      interactive config wizard
   vah doctor                    check config, shell, API
@@ -65,6 +69,32 @@ Run flags:
   --model <id>       override model from config
   --json             emit journal events as JSONL to stdout
 `
+}
+
+func cmdTUI(args []string) int {
+	fs := flag.NewFlagSet("tui", flag.ContinueOnError)
+	cwd := fs.String("cwd", "", "working directory")
+	mode := fs.String("mode", "", "context mode spine|flat")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "vah: load config: %v\n", err)
+		return 1
+	}
+	if *mode == "spine" || *mode == "flat" {
+		cfg.Context.Mode = *mode
+	}
+	dir := *cwd
+	if dir == "" {
+		dir, _ = os.Getwd()
+	}
+	if err := tui.Run(cfg, dir); err != nil {
+		fmt.Fprintf(os.Stderr, "vah: %v\n", err)
+		return 1
+	}
+	return 0
 }
 
 func cmdInit(args []string) int {

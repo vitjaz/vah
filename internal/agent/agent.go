@@ -24,6 +24,42 @@ import (
 
 const maxIterations = 80
 
+// NodeInfo is a UI-friendly view of one scope.
+type NodeInfo struct {
+	ID     string
+	Task   string
+	Result string
+	Depth  int
+	Closed bool
+	Active bool
+}
+
+// Snapshot is everything the UI needs after any state change.
+type Snapshot struct {
+	Stats Stats
+	Tree  []NodeInfo
+}
+
+type Stats struct {
+	ActualTokens   int
+	FlatEstimate   int
+	Window         int
+	SavingsPct     int
+	Requests       int
+	FlatOverflowAt int
+	OpenScopes     int
+	ActiveScope    string
+	Mode           string
+	Yolo           bool
+}
+
+type Hooks struct {
+	Stream      io.Writer // streamed assistant text and tool output
+	OnEvent     func(typ string, data map[string]any)
+	OnSnapshot  func(Snapshot)
+	AskApproval func(ctx context.Context, command string) (string, error)
+}
+
 type Options struct {
 	Prompt      string
 	Cwd         string
@@ -37,20 +73,7 @@ type Options struct {
 	Stderr      io.Writer
 	Interactive bool
 	Mode        string // "spine" | "flat"; empty = from config
-}
-
-// Stats is the context accounting shown by the TUI status bar.
-type Stats struct {
-	ActualTokens   int  // last observed input tokens (exact, from usage), 0 before the first reply
-	FlatEstimate   int  // what a flat harness would have sent by now (~)
-	Window         int
-	SavingsPct     int
-	Requests       int
-	FlatOverflowAt int // request number where flat would first exceed the window (0 = never)
-	OpenScopes     int
-	ActiveScope    string
-	Mode           string
-	Yolo           bool
+	Hooks       *Hooks
 }
 
 type Agent struct {
@@ -61,21 +84,22 @@ type Agent struct {
 	jr     *journal.Writer
 	mem    string
 	stdin  *bufio.Reader
+	stream io.Writer
 	yolo   bool
 	mode   string
 
-	tree  *spine.Tree
-	flat  []provider.Message
-	est   estimator
-	nudge int // last nudge stage (0/60/80/90)
-
-	rawRunes     int // every message ever appended (flat counterfactual)
-	requests     int
-	lastActual   int
+	mu        sync.Mutex
+	tree      *spine.Tree
+	flat      []provider.Message
+	est       estimator
+	nudge     int
+	rawRunes  int
+	requests  int
+	lastActual int
 	flatOverflow int
+	started   bool
 }
 
-// estimator converts text to approximate token counts, calibrated from real usage.
 type estimator struct {
 	mu    sync.Mutex
 	scale float64
@@ -157,25 +181,38 @@ func New(cfg config.Config, opt Options) (*Agent, error) {
 	if err != nil {
 		return nil, err
 	}
+	client := provider.New(cfg.Model.BaseURL, key)
+	client.Headers = cfg.ModelHeaders(opt.SessionID)
+	stream := opt.Stderr
+	if opt.Hooks != nil && opt.Hooks.Stream != nil {
+		stream = opt.Hooks.Stream
+	}
 	a := &Agent{
 		cfg:    cfg,
 		opt:    opt,
-		client: provider.New(cfg.Model.BaseURL, key),
+		client: client,
 		sh:     shell.New(bashBin, opt.Cwd, time.Duration(cfg.Shell.TimeoutS)*time.Second),
 		jr:     jr,
 		yolo:   opt.Yolo || cfg.Approval.Mode == "yolo",
 		stdin:  bufio.NewReader(opt.Stdin),
 		mode:   mode,
 		mem:    memory.Snapshot(opt.Cwd),
+		stream: stream,
 	}
-	if a.mode == "spine" {
+	if mode == "spine" {
 		a.tree = spine.New(opt.Prompt)
 	}
 	return a, nil
 }
 
-func (a *Agent) SessionID() string  { return a.opt.SessionID }
+func (a *Agent) SessionID() string   { return a.opt.SessionID }
 func (a *Agent) JournalPath() string { return a.jr.Path() }
+func (a *Agent) Cwd() string         { return a.opt.Cwd }
+
+func (a *Agent) Close() {
+	a.sh.Close()
+	a.jr.Close()
+}
 
 func (a *Agent) systemPrompt() string {
 	var b strings.Builder
@@ -200,14 +237,14 @@ func (a *Agent) systemPrompt() string {
 
 const spineInstruction = `
 Spine — how your work is organised (mandatory):
-- Your work lives in scopes. The session starts at the root scope (the user's task). A scope is a declared subtask with a goal.
+- Your work is organised in scopes. The session starts at the root scope (the user's task). A scope is a declared subtask with a goal.
 - ` + "`spine`" + ` tool: action=open (with goal) enters a child scope; action=close (with result) finishes the current scope and returns one level; action=next (with result and goal) finishes the current scope and enters a sibling under the same parent.
 - All substantive work must happen inside an opened scope: ` + "`bash`" + ` is rejected while you are at the root scope. Open a scope (action=open) before running commands.
-- A closed scope disappears from your context and is replaced by the result you passed. Everything before the scope stays; everything inside unfinished scopes stays verbatim.
-- Call close/next as the only tool call in the response, and only when the scope's outcome is complete. Write the result with what future-you needs: findings, files changed, decisions, what remains.
-- Open a nested child when a distinct subproblem needs its own work; work toward the goal of the innermost open scope.
+- Scope granularity: open ONE scope per meaningful unit of work (an outcome, not a single command). Inside an open scope run as many bash commands (one per model turn) as the work needs. Do NOT close and reopen between commands when the goal is the same.
+- Call close (or next) as the only tool call in that response, and only when the scope's outcome is achieved. Write the result with what future-you needs: findings, files changed, decisions, what remains.
+- Open a nested child only when a distinct subproblem needs its own work; otherwise keep working in the current scope.
 - If the runtime reminds you that context is large, close the current scope with a concise result.
-- When the user's task is fully done, reply with a short summary and do not call tools.
+- Root coordinates: after a scope closes, open the next scope for the next unit of work. When the user's task is fully done, reply with a short summary and do not call tools.
 `
 
 func bashTool(timeoutS int) provider.Tool {
@@ -276,17 +313,21 @@ func (a *Agent) tools() []provider.Tool {
 }
 
 func (a *Agent) emit(typ string, data map[string]any) {
-	_ = a.jr.Emit(typ, data)
+	if err := a.jr.Emit(typ, data); err != nil {
+		return
+	}
+	if a.opt.Hooks != nil && a.opt.Hooks.OnEvent != nil {
+		a.opt.Hooks.OnEvent(typ, data)
+	}
 }
 
 func (a *Agent) progress(format string, args ...any) {
 	if a.opt.JSON {
 		return
 	}
-	fmt.Fprintf(a.opt.Stderr, format, args...)
+	fmt.Fprintf(a.stream, format, args...)
 }
 
-// storeAppend adds a message to the active context representation and updates the flat counterfactual.
 func (a *Agent) storeAppend(m provider.Message) {
 	runes := utf8.RuneCountInString(m.Content) + 8
 	for _, tc := range m.ToolCalls {
@@ -298,13 +339,22 @@ func (a *Agent) storeAppend(m provider.Message) {
 	} else {
 		a.flat = append(a.flat, m)
 	}
+	a.notify()
 }
 
 func (a *Agent) compiled() []provider.Message {
 	if a.mode == "spine" {
+		if a.tree == nil {
+			return nil
+		}
 		return a.tree.Compile()
 	}
 	return a.flat
+}
+
+func (a *Agent) flatTokens() int {
+	toolsJSON, _ := json.Marshal(a.tools())
+	return a.est.Estimate(a.systemPrompt()) + a.est.Estimate(string(toolsJSON)) + a.est.EstimateRunes(a.rawRunes)
 }
 
 func (a *Agent) estimateRequest(toolsJSON string) int {
@@ -318,12 +368,12 @@ func (a *Agent) estimateRequest(toolsJSON string) int {
 	return n
 }
 
-// Stats reports context accounting for the UI.
-func (a *Agent) Stats() Stats {
+// Snapshot returns the current UI state.
+func (a *Agent) Snapshot() Snapshot {
 	window := a.cfg.Model.ContextWindow
 	st := Stats{
 		ActualTokens:   a.lastActual,
-		FlatEstimate:   a.est.EstimateRunes(a.rawRunes),
+		FlatEstimate:   a.flatTokens(),
 		Window:         window,
 		Requests:       a.requests,
 		FlatOverflowAt: a.flatOverflow,
@@ -337,7 +387,8 @@ func (a *Agent) Stats() Stats {
 	if st.FlatEstimate > 0 {
 		st.SavingsPct = int(float64(st.FlatEstimate-actual) / float64(st.FlatEstimate) * 100)
 	}
-	if a.mode == "spine" {
+	var nodes []NodeInfo
+	if a.mode == "spine" && a.tree != nil {
 		open := a.tree.OpenPath()
 		st.OpenScopes = len(open)
 		if len(open) > 0 {
@@ -345,42 +396,110 @@ func (a *Agent) Stats() Stats {
 		} else {
 			st.ActiveScope = "root"
 		}
+		activeID := st.ActiveScope
+		var walk func(s *spine.Scope, depth int)
+		walk = func(s *spine.Scope, depth int) {
+			if s != a.tree.Root {
+				nodes = append(nodes, NodeInfo{ID: s.ID, Task: s.Task, Result: s.Result, Depth: depth, Closed: s.Closed, Active: !s.Closed && s.ID == activeID})
+			}
+			for _, it := range s.Items {
+				if it.Kind == spine.KindScope {
+					walk(it.Scope, depth+1)
+				}
+			}
+		}
+		walk(a.tree.Root, 0)
 	} else {
 		st.ActiveScope = "flat"
+		nodes = append(nodes, NodeInfo{ID: "flat", Task: "flat history (no scopes)", Depth: 0, Active: true})
 	}
-	return st
+	return Snapshot{Stats: st, Tree: nodes}
 }
 
+func (a *Agent) notify() {
+	if a.opt.Hooks != nil && a.opt.Hooks.OnSnapshot != nil {
+		a.opt.Hooks.OnSnapshot(a.Snapshot())
+	}
+}
+
+// SetMode switches between "spine" and "flat" mid-session, converting the current context.
+func (a *Agent) SetMode(mode string) error {
+	if mode == a.mode {
+		return nil
+	}
+	switch mode {
+	case "flat":
+		a.flat = a.compiled()
+		a.tree = nil
+	case "spine":
+		root := "session"
+		if a.opt.Prompt != "" {
+			root = a.opt.Prompt
+		}
+		t := spine.New(root)
+		for _, m := range a.flat {
+			t.Append(m)
+		}
+		a.tree = t
+		a.flat = nil
+	default:
+		return fmt.Errorf("unknown mode %q (use spine or flat)", mode)
+	}
+	a.mode = mode
+	a.nudge = 0
+	a.emit("config_changed", map[string]any{"context_mode": mode})
+	a.notify()
+	return nil
+}
+
+func (a *Agent) SetYolo(v bool) {
+	a.yolo = v
+	a.emit("config_changed", map[string]any{"yolo": v})
+	a.notify()
+}
+
+// Run executes the prompt given in Options (headless path).
 func (a *Agent) Run(ctx context.Context) error {
 	defer a.sh.Close()
 	defer a.jr.Close()
+	if a.opt.Prompt == "" {
+		return errors.New("no prompt")
+	}
+	_, err := a.Ask(ctx, a.opt.Prompt)
+	return err
+}
 
+// Ask runs one user turn: appends the prompt and loops until the model answers without tool calls.
+func (a *Agent) Ask(ctx context.Context, prompt string) (string, error) {
 	if a.opt.JSON {
 		a.jr.SetTee(a.opt.Stdout)
 	}
-	a.emit("session_start", map[string]any{
-		"session_id":     a.opt.SessionID,
-		"cwd":            a.opt.Cwd,
-		"model":          a.opt.Model,
-		"base_url":       a.cfg.Model.BaseURL,
-		"context_mode":   a.mode,
-		"context_window": a.cfg.Model.ContextWindow,
-		"max_output":     a.cfg.Model.MaxOutput,
-		"yolo":           a.yolo,
-		"memory_sha":     shaShort(a.mem),
-	})
-	userMsg := provider.Message{Role: "user", Content: a.opt.Prompt}
-	a.emit("user_message", map[string]any{"content": a.opt.Prompt})
-	a.storeAppend(userMsg)
-	if a.mode == "spine" {
-		a.emit("scope_root", map[string]any{"id": "root", "task": a.opt.Prompt})
+	if !a.started {
+		a.started = true
+		a.emit("session_start", map[string]any{
+			"session_id":     a.opt.SessionID,
+			"cwd":            a.opt.Cwd,
+			"model":          a.opt.Model,
+			"base_url":       a.cfg.Model.BaseURL,
+			"context_mode":   a.mode,
+			"context_window": a.cfg.Model.ContextWindow,
+			"max_output":     a.cfg.Model.MaxOutput,
+			"yolo":           a.yolo,
+			"memory_sha":     shaShort(a.mem),
+		})
 	}
+	if a.mode == "spine" && a.tree == nil {
+		a.tree = spine.New(prompt)
+		a.emit("scope_root", map[string]any{"id": "root", "task": prompt})
+	}
+	a.emit("user_message", map[string]any{"content": prompt})
+	a.storeAppend(provider.Message{Role: "user", Content: prompt})
 
 	finalText := ""
 	for iter := 0; iter < maxIterations; iter++ {
 		if err := ctx.Err(); err != nil {
 			a.emit("session_end", map[string]any{"reason": "interrupted"})
-			return err
+			return "", err
 		}
 
 		tools := a.tools()
@@ -390,7 +509,6 @@ func (a *Agent) Run(ctx context.Context) error {
 			limit = a.cfg.Model.ContextWindow
 		}
 
-		// Spine discipline nudges at 60/80/90% of the window.
 		if a.mode == "spine" {
 			a.maybeNudge(a.estimateRequest(string(toolsJSON)))
 			toolsJSON, _ = json.Marshal(a.tools())
@@ -399,39 +517,38 @@ func (a *Agent) Run(ctx context.Context) error {
 		est := a.estimateRequest(string(toolsJSON))
 		if est > limit {
 			a.emit("session_end", map[string]any{"reason": "context_budget"})
-			return fmt.Errorf("context budget exceeded: estimated ~%d tokens > limit %d (context_window=%d, max_output=%d). Close the open scope, start a new session, or raise context_window", est, limit, a.cfg.Model.ContextWindow, a.cfg.Model.MaxOutput)
+			return "", fmt.Errorf("context budget exceeded: estimated ~%d tokens > limit %d (context_window=%d, max_output=%d). Close the open scope, start a new session, or raise context_window", est, limit, a.cfg.Model.ContextWindow, a.cfg.Model.MaxOutput)
 		}
 
 		a.requests++
 		streamed := false
+		msgs := append([]provider.Message{{Role: "system", Content: a.systemPrompt()}}, a.compiled()...)
 		resp, err := a.client.Stream(ctx, provider.Request{
-			Model:        a.opt.Model,
-			Messages:     append([]provider.Message{{Role: "system", Content: a.systemPrompt()}}, a.compiled()...),
-			Tools:        tools,
-			MaxOutput:    a.cfg.Model.MaxOutput,
-			Temperature:  a.cfg.Model.Temperature,
-			ExtraHeaders: a.cfg.Model.Headers,
+			Model:       a.opt.Model,
+			Messages:    msgs,
+			Tools:       tools,
+			MaxOutput:   a.cfg.Model.MaxOutput,
+			Temperature: a.cfg.Model.Temperature,
 		}, func(content, reasoning string) {
 			if content != "" && !a.opt.JSON {
-				fmt.Fprint(a.opt.Stderr, content)
+				fmt.Fprint(a.stream, content)
 				streamed = true
 			}
 		})
 		if err != nil {
 			a.emit("session_end", map[string]any{"reason": "provider_error", "error": err.Error()})
-			return err
+			return "", err
 		}
 		if streamed && !a.opt.JSON {
-			fmt.Fprintln(a.opt.Stderr)
+			fmt.Fprintln(a.stream)
 		}
 
 		msg := resp.Message
 		msg.Role = "assistant"
 		a.est.Calibrate(est, resp.Usage.InputTokens)
 		a.lastActual = resp.Usage.InputTokens
-		if a.flatOverflow == 0 && a.lastActual > 0 && a.rawRunes > 0 {
-			// first request where the flat counterfactual exceeds the usable window
-			if a.est.EstimateRunes(a.rawRunes) > limit {
+		if a.flatOverflow == 0 && a.requests > 0 {
+			if a.flatTokens() > limit {
 				a.flatOverflow = a.requests
 			}
 		}
@@ -440,7 +557,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			"output_tokens":          resp.Usage.OutputTokens,
 			"estimated_input_tokens": est,
 			"context_window":         a.cfg.Model.ContextWindow,
-			"flat_estimate_tokens":   a.est.EstimateRunes(a.rawRunes),
+			"flat_estimate_tokens":   a.flatTokens(),
 			"request":                a.requests,
 		})
 		tcs := make([]map[string]any, 0, len(msg.ToolCalls))
@@ -459,16 +576,14 @@ func (a *Agent) Run(ctx context.Context) error {
 			break
 		}
 
-		// assistant message belongs to the scope that was active when it was produced
 		a.storeAppend(msg)
-
 		for _, tc := range msg.ToolCalls {
 			a.handleToolCall(ctx, tc)
 		}
 
 		if iter == maxIterations-1 {
 			a.emit("session_end", map[string]any{"reason": "max_iterations"})
-			return fmt.Errorf("stopped after %d model iterations without a final answer", maxIterations)
+			return "", fmt.Errorf("stopped after %d model iterations without a final answer", maxIterations)
 		}
 	}
 
@@ -476,11 +591,12 @@ func (a *Agent) Run(ctx context.Context) error {
 		fmt.Fprintln(a.opt.Stdout, finalText)
 	}
 	a.emit("session_end", map[string]any{"reason": "completed"})
-	return nil
+	a.notify()
+	return finalText, nil
 }
 
 func (a *Agent) maybeNudge(est int) {
-	if a.mode != "spine" {
+	if a.mode != "spine" || a.tree == nil {
 		return
 	}
 	active := a.tree.Active()
@@ -543,7 +659,7 @@ func (a *Agent) execBash(ctx context.Context, tc provider.ToolCall) string {
 	command := args.Command
 
 	if !a.isAllowed(command) {
-		decision, err := a.askApproval(command)
+		decision, err := a.approve(ctx, command)
 		if err != nil {
 			return "denied by user: " + err.Error()
 		}
@@ -552,12 +668,13 @@ func (a *Agent) execBash(ctx context.Context, tc provider.ToolCall) string {
 			return "denied by user: command was not run"
 		}
 		a.emit("approval", map[string]any{"command": command, "decision": decision})
+		a.notify()
 	}
 
 	a.progress("\n$ %s\n", command)
 	res, err := a.sh.Run(ctx, command, func(s string) {
 		if !a.opt.JSON {
-			fmt.Fprint(a.opt.Stderr, s)
+			fmt.Fprint(a.stream, s)
 		}
 	})
 	if err != nil {
@@ -615,6 +732,7 @@ func (a *Agent) execSpine(tc provider.ToolCall) string {
 		a.nudge = 0
 		a.emit("scope_open", map[string]any{"id": s.ID, "parent": s.Parent.ID, "goal": s.Task})
 		a.progress("\n[scope %s opened: %s]\n", s.ID, s.Task)
+		a.notify()
 		return fmt.Sprintf("scope %s opened (parent %s). Continue working inside %s.", s.ID, s.Parent.ID, s.ID)
 	case "close":
 		if strings.TrimSpace(args.Result) == "" {
@@ -630,6 +748,7 @@ func (a *Agent) execSpine(tc provider.ToolCall) string {
 		a.nudge = 0
 		a.emit("scope_close", map[string]any{"id": id, "result": args.Result})
 		a.progress("\n[scope %s closed, back in %s]\n", id, parent)
+		a.notify()
 		return fmt.Sprintf("scope %s closed; its details are now folded into the returned result. You are back in %s.", id, parent)
 	case "next":
 		if strings.TrimSpace(args.Result) == "" || strings.TrimSpace(args.Goal) == "" {
@@ -644,13 +763,12 @@ func (a *Agent) execSpine(tc provider.ToolCall) string {
 		a.emit("scope_close", map[string]any{"id": id, "result": args.Result})
 		a.emit("scope_open", map[string]any{"id": s.ID, "parent": s.Parent.ID, "goal": s.Task})
 		a.progress("\n[scope %s closed; scope %s opened: %s]\n", id, s.ID, s.Task)
+		a.notify()
 		return fmt.Sprintf("scope %s closed and scope %s opened under %s.", id, s.ID, s.Parent.ID)
 	default:
 		return `error: unknown action; use "open", "close" or "next"`
 	}
 }
-
-func nextScopeHint() string { return "" }
 
 func (a *Agent) execMemory(tc provider.ToolCall) string {
 	var args struct {
@@ -684,7 +802,14 @@ func (a *Agent) isAllowed(command string) bool {
 	return false
 }
 
-func (a *Agent) askApproval(command string) (string, error) {
+func (a *Agent) approve(ctx context.Context, command string) (string, error) {
+	if a.opt.Hooks != nil && a.opt.Hooks.AskApproval != nil {
+		return a.opt.Hooks.AskApproval(ctx, command)
+	}
+	return a.askApprovalCLI(ctx, command)
+}
+
+func (a *Agent) askApprovalCLI(ctx context.Context, command string) (string, error) {
 	if !a.opt.Interactive {
 		return "", errors.New("approval required but stdin is not interactive; pass --yolo or --allow")
 	}
