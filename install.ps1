@@ -25,7 +25,23 @@ Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 $exe = Join-Path $InstallDir "vah.exe"
-if (Test-Path $exe) { Remove-Item -Force $exe }
+if (Test-Path $exe) {
+    try {
+        Remove-Item -Force $exe -ErrorAction Stop
+    }
+    catch {
+        # A running vah.exe cannot be deleted, but it can be renamed on Windows.
+        $bak = Join-Path $InstallDir "vah.exe.old"
+        try {
+            if (Test-Path $bak) { Remove-Item -Force $bak -ErrorAction SilentlyContinue }
+            Rename-Item -Path $exe -NewName "vah.exe.old" -ErrorAction Stop
+        }
+        catch {
+            Write-Error "Cannot replace $exe. Close every running vah window and run the installer again."
+            exit 1
+        }
+    }
+}
 Move-Item -Force $tmp $exe
 
 if (-not $NoPath) {
