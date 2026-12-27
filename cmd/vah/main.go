@@ -200,10 +200,10 @@ func cmdDoctor(args []string) int {
 	}
 	ids, _ := journal.ListSessions(config.SessionsDir())
 	ok("sessions", fmt.Sprintf("%d saved", len(ids)))
-	if cfg.Context.Mode == "spine" {
-		warn("context", `mode "spine" configured; this build runs flat history only (Spine engine is M1)`)
-	} else {
+	if cfg.Context.Mode == "spine" || cfg.Context.Mode == "flat" {
 		ok("context", "mode "+cfg.Context.Mode)
+	} else {
+		warn("context", "unknown mode "+cfg.Context.Mode+"; will use spine")
 	}
 	fmt.Printf("  info  model        %s (context_window=%d, max_output=%d)\n", cfg.Model.Model, cfg.Model.ContextWindow, cfg.Model.MaxOutput)
 	if failed > 0 {
